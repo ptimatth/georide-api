@@ -1,26 +1,20 @@
-""" GeoRide socket-io implementation """
+"""GeoRide Socket.IO client with per-instance handlers and resilient reconnects."""
 import logging
+import threading
+
 import socketio
 
 from georideapilib.api import GEORIDE_SOCKET_HOST
 
 _LOGGER = logging.getLogger(__name__)
 
-sio = socketio.Client(reconnection=True, reconnection_attempts=5, reconnection_delay=1000, reconnection_delay_max=5000, randomization_factor=0.5) # pylint: disable=C0103
 
-@sio.on('connect')
-def on_connect():
-    """ event: connected """
-    _LOGGER.debug('GeoRide socket connected')
+class GeoRideSocket:
+    """Manage one independent GeoRide Socket.IO connection."""
 
-@sio.on('disconnect')
-def on_disconnect():
-    """ event: disconnected """
-    _LOGGER.debug('GeoRide socket disconnected')
+    _RECONNECT_DELAY_BASE = 5
+    _RECONNECT_DELAY_MAX = 300
 
-
-class GeoRideSocket():
-    """docstring for GeoRideSocket"""
     def __init__(self):
         self._on_message_callback = None
         self._on_device_callback = None
@@ -29,87 +23,126 @@ class GeoRideSocket():
         self._on_refresh_tracker_callback = None
         self._on_locked_callback = None
         self._initialised = False
-
+        self._stop_event = threading.Event()
+        self._sio = socketio.Client(
+            reconnection=True,
+            reconnection_attempts=0,
+            reconnection_delay=1,
+            reconnection_delay_max=5,
+            randomization_factor=0.5,
+        )
 
     def subscribe_on_message(self, callback_function):
-        """event: tells you authentication informations."""
+        """Subscribe to authentication information messages."""
         self._on_message_callback = callback_function
 
     def subscribe_device(self, callback_function):
-        """event: tells you when a device is added to the account."""
+        """Subscribe to device-added or device-updated events."""
         self._on_device_callback = callback_function
 
     def subscribe_position(self, callback_function):
-        """event: tells you when a device sent a position."""
+        """Subscribe to tracker position events."""
         self._on_position_callback = callback_function
 
     def subscribe_alarm(self, callback_function):
-        """event: tells you when a device trigger an alarm."""
+        """Subscribe to tracker alarm events."""
         self._on_alarm_callback = callback_function
 
     def subscribe_refresh_tracker(self, callback_function):
-        """event: tells you when you need to refresh your list of trackers"""
+        """Subscribe to tracker-list refresh instructions."""
         self._on_refresh_tracker_callback = callback_function
 
     def subscribe_locked(self, callback_function):
-        """event: tells you when a device has been locked or unlocked."""
+        """Subscribe to tracker lock-state events."""
         self._on_locked_callback = callback_function
 
+    @property
+    def is_connected(self):
+        """Whether the underlying Socket.IO client is connected."""
+        return self._sio.connected
 
     def init(self):
-        """init the context"""
-        @sio.on('message')
-        def on_message(data):
-            """ on_message """
-            _LOGGER.debug('Message received: %s', data)
-            if self._on_message_callback is not None:
-                self._on_message_callback(data)
-        
-        @sio.on('device')
-        def on_device(data):
-            """ on_device """
-            _LOGGER.debug('Device received: %s', data)
-            if self._on_device_callback is not None:
-                self._on_device_callback(data)
-        
-        @sio.on('position')
-        def on_position(data):
-            """ on_position """
-            _LOGGER.debug('Position received:%s', data)
-            if self._on_position_callback is not None:
-                self._on_position_callback(data)
+        """Register event handlers once for this client instance."""
+        if self._initialised:
+            return
 
-        @sio.on('alarm')
-        def on_alarm(data):
-            """ on_alarm """
-            _LOGGER.debug('Alarm received: %s', data)
-            if self._on_alarm_callback is not None:
-                self._on_alarm_callback(data)
-            
-        @sio.on('refreshTrackersInstruction')
-        def on_refresh_tracker():
-            """ on_refresh_tracker """
-            _LOGGER.debug('Refresh tracker received')
-            if self._on_refresh_tracker_callback is not None:
-                self._on_refresh_tracker_callback()
-
-        @sio.on('lockedPosition')
-        def on_locked(data):
-            """ on_locked """
-            _LOGGER.debug('Locked received: %s', data)
-            if self._on_locked_callback is not None:
-                self._on_locked_callback(data)        
+        self._sio.on("connect", self._on_connect)
+        self._sio.on("disconnect", self._on_disconnect)
+        self._sio.on("message", self._on_message)
+        self._sio.on("device", self._on_device)
+        self._sio.on("position", self._on_position)
+        self._sio.on("alarm", self._on_alarm)
+        self._sio.on("refreshTrackersInstruction", self._on_refresh_tracker)
+        self._sio.on("lockedPosition", self._on_locked)
         self._initialised = True
 
-    def connect(self, auth_token):
-        """ connect to the georide socket"""
-        if self._initialised is not False:
-            sio.connect(GEORIDE_SOCKET_HOST, headers={'token': auth_token})
-            sio.wait()
+    def _on_connect(self):
+        _LOGGER.info("GeoRide socket connected")
 
-        else:
-            _LOGGER.error("Please call init() before")
-        
+    def _on_disconnect(self):
+        _LOGGER.info("GeoRide socket disconnected")
+
+    def _dispatch(self, event_name, callback_function, data=None):
+        _LOGGER.debug("GeoRide socket event %s: %s", event_name, data)
+        if callback_function is not None:
+            try:
+                if data is None:
+                    callback_function()
+                else:
+                    callback_function(data)
+            except Exception:
+                _LOGGER.exception("Error in GeoRide socket %s callback", event_name)
+
+    def _on_message(self, data):
+        self._dispatch("message", self._on_message_callback, data)
+
+    def _on_device(self, data):
+        self._dispatch("device", self._on_device_callback, data)
+
+    def _on_position(self, data):
+        self._dispatch("position", self._on_position_callback, data)
+
+    def _on_alarm(self, data):
+        self._dispatch("alarm", self._on_alarm_callback, data)
+
+    def _on_refresh_tracker(self):
+        self._dispatch("refreshTrackersInstruction", self._on_refresh_tracker_callback)
+
+    def _on_locked(self, data):
+        self._dispatch("lockedPosition", self._on_locked_callback, data)
+
+    def connect(self, auth_token):
+        """Connect and keep retrying initial failures until disconnected."""
+        if not self._initialised:
+            _LOGGER.error("Please call init() before connect()")
+            return
+
+        self._stop_event.clear()
+        attempt = 0
+        while not self._stop_event.is_set():
+            try:
+                self._sio.connect(GEORIDE_SOCKET_HOST, headers={"token": auth_token})
+                # Socket.IO handles reconnects after an established session drops.
+                # wait() returns when the client is intentionally disconnected.
+                self._sio.wait()
+                if self._stop_event.is_set():
+                    break
+                _LOGGER.warning("GeoRide socket stopped; reconnecting")
+            except Exception:
+                if self._stop_event.is_set():
+                    break
+                _LOGGER.exception("GeoRide socket connection failed")
+
+            delay = min(
+                self._RECONNECT_DELAY_BASE * (2 ** attempt),
+                self._RECONNECT_DELAY_MAX,
+            )
+            attempt += 1
+            _LOGGER.info("Retrying GeoRide socket connection in %s seconds", delay)
+            self._stop_event.wait(delay)
+
     def disconnect(self):
-        """disconnect from the georide socket"""
-        sio.disconnect()
+        """Stop reconnecting and close this client's connection."""
+        self._stop_event.set()
+        if self._sio.connected:
+            self._sio.disconnect()
